@@ -70,8 +70,9 @@ const unsigned ScheduleMetrics::ScaleFactor = 100;
 GCNSchedStrategy::GCNSchedStrategy(const MachineSchedContext *C)
     : GenericScheduler(C),
       CLOpts(C->MF->getSubtarget<GCNSubtarget>().getCLOpts()),
-      TargetOccupancy(0), MF(nullptr), DownwardTracker(*C->LIS),
-      UpwardTracker(*C->LIS), HasHighPressure(false) {
+      TargetOccupancy(0), MF(nullptr),
+      DownwardTracker(*C->LIS, C->MF->getRegInfo()),
+      UpwardTracker(*C->LIS, C->MF->getRegInfo()), HasHighPressure(false) {
   if (CLOpts.use_amdgpu_trackers != BoolOrDefault::Default)
     GCNTrackersOverride = CLOpts.use_amdgpu_trackers == BoolOrDefault::True;
   VGPRThresholdPercent = VGPRThresholdPercentOpt;
@@ -1011,7 +1012,7 @@ GCNScheduleDAGMILive::GCNScheduleDAGMILive(
     : ScheduleDAGMILive(C, std::move(S)), ST(MF.getSubtarget<GCNSubtarget>()),
       MFI(*MF.getInfo<SIMachineFunctionInfo>()),
       StartingOccupancy(MFI.getOccupancy()), MinOccupancy(StartingOccupancy),
-      RegionLiveOuts(this, /*IsLiveOut=*/true) {
+      RegionVirtLiveOuts(this, /*IsLiveOut=*/true) {
 
   // We want regions with a single MI to be scheduled so that we can reason
   // about them correctly during scheduling stages that move MIs between regions
@@ -1061,15 +1062,22 @@ GCNRegPressure GCNScheduleDAGMILive::getRealRegPressure(
     unsigned RegionIdx,
     std::function<void(const GCNRegPressure &)> PressureCallback) const {
   if (Regions[RegionIdx].first == Regions[RegionIdx].second) {
-    GCNRegPressure RP = llvm::getRegPressure(MRI, LiveIns[RegionIdx]);
+    GCNRegPressure RP = llvm::getVirtRegPressure(MRI, VirtLiveIns[RegionIdx]);
+    // Fold in physical live-in pressure so that empty regions are consistent
+    // with non-empty regions. This is a no-op when physical tracking is off,
+    // since the snapshot has no set units.
+    const auto *SRI =
+        static_cast<const SIRegisterInfo *>(MRI.getTargetRegisterInfo());
+    llvm::addPhysRegPressure(RP, *SRI, PhysLiveIns[RegionIdx]);
     if (PressureCallback)
       PressureCallback(RP);
     return RP;
   }
-  GCNDownwardRPTracker RPTracker(*LIS);
+  GCNDownwardRPTracker RPTracker(*LIS, MF.getRegInfo());
   bool HasInstrs =
       RPTracker.reset(*Regions[RegionIdx].first, Regions[RegionIdx].second,
-                      &LiveIns[RegionIdx]);
+                      &VirtLiveIns[RegionIdx]);
+  RPTracker.initPhysLiveUnits(PhysLiveIns[RegionIdx]);
   // reset() does not pass the live-in pressure to the callback.
   if (PressureCallback) {
     PressureCallback(RPTracker.getPressure());
@@ -1086,9 +1094,87 @@ static MachineInstr *getLastMIForRegion(MachineBasicBlock::iterator RegionBegin,
   return &*skipDebugInstructionsBackward(std::prev(RegionEnd), RegionBegin);
 }
 
+BitVector GCNScheduleDAGMILive::computeBlockPhysLiveRegUnits(
+    const MachineBasicBlock *MBB, unsigned FirstRegion, unsigned LastRegion) {
+  const SIRegisterInfo *SRI =
+      static_cast<const SIRegisterInfo *>(MRI.getTargetRegisterInfo());
+  BitVector LiveUnits(SRI->getNumRegUnits());
+  if (!isPhysRegTrackingEnabled())
+    return LiveUnits;
+
+  // Index the region boundaries by the instruction they precede.
+  DenseMap<const MachineInstr *, SmallVector<unsigned, 2>> RegionsStartingAt,
+      RegionsEndingBefore;
+  SmallVector<unsigned, 2> RegionsEndingAtBlockEnd;
+  for (unsigned R = FirstRegion; R <= LastRegion; ++R) {
+    if (Regions[R].first != MBB->end())
+      RegionsStartingAt[&*Regions[R].first].push_back(R);
+    if (Regions[R].second == MBB->end())
+      RegionsEndingAtBlockEnd.push_back(R);
+    else
+      RegionsEndingBefore[&*Regions[R].second].push_back(R);
+  }
+
+  auto ShouldTrack = [&](Register Reg) {
+    return Reg.isPhysical() && MRI.isAllocatable(Reg);
+  };
+  auto AddUnits = [&](Register Reg) {
+    for (MCRegUnit Unit : SRI->regunits(Reg.asMCReg()))
+      LiveUnits.set(static_cast<unsigned>(Unit));
+  };
+  auto RemoveUnits = [&](Register Reg) {
+    for (MCRegUnit Unit : SRI->regunits(Reg.asMCReg()))
+      LiveUnits.reset(static_cast<unsigned>(Unit));
+  };
+
+  // LiveRegUnits::addLiveOuts() is not used here: it adds units for
+  // non-allocatable registers too, which this pressure model ignores.
+  if (MF.getProperties().hasTracksLiveness())
+    for (const auto &LO : MBB->liveouts())
+      if (MRI.isAllocatable(LO.PhysReg))
+        AddUnits(LO.PhysReg);
+
+  auto RecordAt = [&](MachineBasicBlock::const_iterator Pos) {
+    if (Pos == MBB->end()) {
+      for (unsigned R : RegionsEndingAtBlockEnd)
+        PhysLiveOuts[R] = LiveUnits;
+      return;
+    }
+    const MachineInstr *MI = &*Pos;
+    if (auto It = RegionsEndingBefore.find(MI); It != RegionsEndingBefore.end())
+      for (unsigned R : It->second)
+        PhysLiveOuts[R] = LiveUnits;
+    if (auto It = RegionsStartingAt.find(MI); It != RegionsStartingAt.end())
+      for (unsigned R : It->second)
+        PhysLiveIns[R] = LiveUnits;
+  };
+
+  // Walk the block backwards from the end to the top.
+  // MBB->liveins() is not used since it records no extent, so a forward
+  // walk seeded from it never retires a unit that no instruction reads,
+  // inflating the pressure of every region in the block.
+  MachineBasicBlock::const_iterator Pos = MBB->end();
+  RecordAt(Pos);
+  while (Pos != MBB->begin()) {
+    const MachineInstr &MI = *--Pos;
+    if (!MI.isDebugInstr()) {
+      for (const MachineOperand &MO : MI.all_defs())
+        if (ShouldTrack(MO.getReg()))
+          RemoveUnits(MO.getReg());
+      for (const MachineOperand &MO : MI.all_uses())
+        if (MO.readsReg() && ShouldTrack(MO.getReg()))
+          AddUnits(MO.getReg());
+    }
+    RecordAt(Pos);
+  }
+  // The walk ended at the top of the block, so this is the block's live-in
+  // set.
+  return LiveUnits;
+}
+
 void GCNScheduleDAGMILive::computeBlockPressure(unsigned RegionIdx,
                                                 const MachineBasicBlock *MBB) {
-  GCNDownwardRPTracker RPTracker(*LIS);
+  GCNDownwardRPTracker RPTracker(*LIS, MF.getRegInfo());
 
   // If the block has the only successor then live-ins of that successor are
   // live-outs of the current block. We can reuse calculated live set if the
@@ -1116,27 +1202,33 @@ void GCNScheduleDAGMILive::computeBlockPressure(unsigned RegionIdx,
   --CurRegion;
 
   auto I = MBB->begin();
-  auto LiveInIt = MBBLiveIns.find(MBB);
+  auto VirtLiveInIt = MBBVirtLiveIns.find(MBB);
   auto &Rgn = Regions[CurRegion];
   auto *NonDbgMI = &*skipDebugInstructionsForward(Rgn.first, Rgn.second);
-  if (LiveInIt != MBBLiveIns.end()) {
-    auto LiveIn = std::move(LiveInIt->second);
-    RPTracker.reset(*MBB->begin(), MBB->end(), &LiveIn);
-    MBBLiveIns.erase(LiveInIt);
+
+  // Physical register live-ins and live-outs of every region are computed up
+  // front by a backward walk.
+  BitVector BlockEntryUnits =
+      computeBlockPhysLiveRegUnits(MBB, RegionIdx, CurRegion);
+
+  if (VirtLiveInIt != MBBVirtLiveIns.end()) {
+    auto VirtLiveIn = std::move(VirtLiveInIt->second);
+    RPTracker.reset(*MBB->begin(), VirtLiveIn, BlockEntryUnits);
+    MBBVirtLiveIns.erase(VirtLiveInIt);
   } else {
     I = Rgn.first;
-    auto LRS = BBLiveInMap.lookup(NonDbgMI);
+    auto VirtLiveInSet = BBVirtLiveInMap.lookup(NonDbgMI);
 #ifdef EXPENSIVE_CHECKS
-    assert(isEqual(getLiveRegsBefore(*NonDbgMI, *LIS), LRS));
+    assert(isEqual(getVirtLiveRegsBefore(*NonDbgMI, *LIS), VirtLiveInSet));
 #endif
-    RPTracker.reset(*I, I->getParent()->end(), &LRS);
+    RPTracker.reset(*I, VirtLiveInSet, PhysLiveIns[CurRegion]);
   }
 
   for (;;) {
     I = RPTracker.getNext();
 
     if (Regions[CurRegion].first == I || NonDbgMI == I) {
-      LiveIns[CurRegion] = RPTracker.getLiveRegs();
+      VirtLiveIns[CurRegion] = RPTracker.getVirtLiveRegs();
       RPTracker.clearMaxPressure();
     }
 
@@ -1148,6 +1240,10 @@ void GCNScheduleDAGMILive::computeBlockPressure(unsigned RegionIdx,
       NonDbgMI = &*skipDebugInstructionsForward(Rgn.first, Rgn.second);
     }
     RPTracker.advanceBeforeNext();
+    assert((!isPhysRegTrackingEnabled() ||
+            (Regions[CurRegion].first != I && NonDbgMI != I) ||
+            RPTracker.getPhysLiveRegUnits() == PhysLiveIns[CurRegion]) &&
+           "tracked physical live-ins differ from the backward walk");
     RPTracker.advanceToNext();
   }
 
@@ -1157,12 +1253,12 @@ void GCNScheduleDAGMILive::computeBlockPressure(unsigned RegionIdx,
       RPTracker.advanceToNext();
       RPTracker.advance(MBB->end());
     }
-    MBBLiveIns[OnlySucc] = RPTracker.moveLiveRegs();
+    MBBVirtLiveIns[OnlySucc] = RPTracker.moveVirtLiveRegs();
   }
 }
 
 DenseMap<MachineInstr *, GCNRPTracker::LiveRegSet>
-GCNScheduleDAGMILive::getRegionLiveInMap() const {
+GCNScheduleDAGMILive::getRegionVirtLiveInMap() const {
   assert(!Regions.empty());
   std::vector<MachineInstr *> RegionFirstMIs;
   RegionFirstMIs.reserve(Regions.size());
@@ -1170,11 +1266,11 @@ GCNScheduleDAGMILive::getRegionLiveInMap() const {
     RegionFirstMIs.push_back(
         &*skipDebugInstructionsForward(RegionBegin, RegionEnd));
 
-  return getLiveRegMap(RegionFirstMIs, /*After=*/false, *LIS);
+  return getVirtLiveRegMap(RegionFirstMIs, /*After=*/false, *LIS);
 }
 
 DenseMap<MachineInstr *, GCNRPTracker::LiveRegSet>
-GCNScheduleDAGMILive::getRegionLiveOutMap() const {
+GCNScheduleDAGMILive::getRegionVirtLiveOutMap() const {
   assert(!Regions.empty());
   std::vector<MachineInstr *> RegionLastMIs;
   RegionLastMIs.reserve(Regions.size());
@@ -1184,14 +1280,14 @@ GCNScheduleDAGMILive::getRegionLiveOutMap() const {
       continue;
     RegionLastMIs.push_back(getLastMIForRegion(RegionBegin, RegionEnd));
   }
-  return getLiveRegMap(RegionLastMIs, /*After=*/true, *LIS);
+  return getVirtLiveRegMap(RegionLastMIs, /*After=*/true, *LIS);
 }
 
-void RegionPressureMap::buildLiveRegMap() {
+void RegionPressureMap::buildVirtLiveRegMap() {
   IdxToInstruction.clear();
 
-  RegionLiveRegMap =
-      IsLiveOut ? DAG->getRegionLiveOutMap() : DAG->getRegionLiveInMap();
+  RegionVirtLiveRegMap = IsLiveOut ? DAG->getRegionVirtLiveOutMap()
+                                   : DAG->getRegionVirtLiveInMap();
   for (unsigned I = 0; I < DAG->Regions.size(); I++) {
     auto &[RegionBegin, RegionEnd] = DAG->Regions[I];
     // Skip empty regions.
@@ -1207,7 +1303,9 @@ void GCNScheduleDAGMILive::finalizeSchedule() {
   // Start actual scheduling here. This function is called by the base
   // MachineScheduler after all regions have been recorded by
   // GCNScheduleDAGMILive::schedule().
-  LiveIns.resize(Regions.size());
+  VirtLiveIns.resize(Regions.size());
+  PhysLiveIns.resize(Regions.size());
+  PhysLiveOuts.resize(Regions.size());
   Pressure.resize(Regions.size());
   RegionsWithHighRP.resize(static_cast<unsigned>(Regions.size()));
   RegionsWithExcessRP.resize(static_cast<unsigned>(Regions.size()));
@@ -1224,9 +1322,9 @@ void GCNScheduleDAGMILive::runSchedStages() {
 
   GCNSchedStrategy &S = static_cast<GCNSchedStrategy &>(*SchedImpl);
   if (!Regions.empty()) {
-    BBLiveInMap = getRegionLiveInMap();
+    BBVirtLiveInMap = getRegionVirtLiveInMap();
     if (S.useGCNTrackers())
-      RegionLiveOuts.buildLiveRegMap();
+      RegionVirtLiveOuts.buildVirtLiveRegMap();
   }
 
 #ifndef NDEBUG
@@ -1254,9 +1352,11 @@ void GCNScheduleDAGMILive::runSchedStages() {
 
       if (S.useGCNTrackers()) {
         const unsigned RegionIdx = Stage->getRegionIdx();
-        S.getDownwardTracker().reset(MRI, LiveIns[RegionIdx]);
+        S.getDownwardTracker().reset(MRI, VirtLiveIns[RegionIdx],
+                                     PhysLiveIns[RegionIdx]);
         S.getUpwardTracker().reset(
-            MRI, RegionLiveOuts.getLiveRegsForRegionIdx(RegionIdx));
+            MRI, RegionVirtLiveOuts.getVirtLiveRegsForRegionIdx(RegionIdx),
+            PhysLiveOuts[RegionIdx]);
       }
 
       ScheduleDAGMILive::schedule();
@@ -1476,9 +1576,9 @@ bool ClusteredLowOccStage::initGCNSchedStage() {
 }
 
 bool PreRARematStage::initGCNSchedStage() {
-  // FIXME: This pass will invalidate cached BBLiveInMap and MBBLiveIns for
-  // regions inbetween the defs and region we sinked the def to. Will need to be
-  // fixed if there is another pass after this pass.
+  // FIXME: This pass will invalidate cached BBVirtLiveInMap and MBBVirtLiveIns
+  // for regions inbetween the defs and region we sinked the def to. Will need
+  // to be fixed if there is another pass after this pass.
   assert(!S.hasNextStage());
 
   if (!GCNSchedStage::initGCNSchedStage() || DAG.Regions.size() <= 1)
@@ -1522,12 +1622,14 @@ bool PreRARematStage::initGCNSchedStage() {
   });
 
   LiveOuts.reserve(DAG.Regions.size());
-  DAG.RegionLiveOuts.buildLiveRegMap();
+  DAG.RegionVirtLiveOuts.buildVirtLiveRegMap();
   for (unsigned RegionIdx : seq(DAG.Regions.size()))
-    LiveOuts.push_back(DAG.RegionLiveOuts.getLiveRegsForRegionIdx(RegionIdx));
+    LiveOuts.push_back(
+        DAG.RegionVirtLiveOuts.getVirtLiveRegsForRegionIdx(RegionIdx));
 
-  Strategy = std::make_unique<GCNRematStrategy>(MF, DAG.Regions, DAG.LiveIns,
-                                                LiveOuts, *DAG.LIS, *DAG.MBFI);
+  Strategy = std::make_unique<GCNRematStrategy>(
+      MF, DAG.Regions, DAG.VirtLiveIns, LiveOuts, DAG.PhysLiveIns, *DAG.LIS,
+      *DAG.MBFI);
   if (TargetOcc.has_value()) {
     // Rematerialization is likely to move instructions into higher frequency
     // regions, increasing their total sum latency. This is acceptable if we are
@@ -1549,7 +1651,8 @@ bool PreRARematStage::initGCNSchedStage() {
   // Reflect changes in the DAG and compute achieved occupancy.
   LLVM_DEBUG(dbgs() << "==== REMAT RESULTS ====\n");
   for (unsigned RegionIdx : RescheduleRegions.set_bits()) {
-    DAG.RegionLiveOuts.getLiveRegsForRegionIdx(RegionIdx) = LiveOuts[RegionIdx];
+    DAG.RegionVirtLiveOuts.getVirtLiveRegsForRegionIdx(RegionIdx) =
+        LiveOuts[RegionIdx];
     LLVM_DEBUG(dbgs() << '[' << RegionIdx << "] Achieved occupancy "
                       << DAG.Pressure[RegionIdx].getOccupancy(ST, VGPRBlockSize)
                       << '\n');
@@ -1638,12 +1741,12 @@ bool GCNSchedStage::initGCNRegion() {
 
   PressureBefore = DAG.Pressure[RegionIdx];
 
-  LLVM_DEBUG(
-      dbgs() << "Pressure before scheduling:\nRegion live-ins:"
-             << print(DAG.LiveIns[RegionIdx], DAG.MRI)
-             << "Region live-in pressure:  "
-             << print(llvm::getRegPressure(DAG.MRI, DAG.LiveIns[RegionIdx]))
-             << "Region register pressure: " << print(PressureBefore));
+  LLVM_DEBUG(dbgs() << "Pressure before scheduling:\nRegion live-ins:"
+                    << print(DAG.VirtLiveIns[RegionIdx], DAG.MRI)
+                    << "Region live-in pressure:  "
+                    << print(llvm::getVirtRegPressure(
+                           DAG.MRI, DAG.VirtLiveIns[RegionIdx]))
+                    << "Region register pressure: " << print(PressureBefore));
 
   S.HasHighPressure = false;
   S.KnownExcessRP = isRegionWithExcessRP();
@@ -2105,7 +2208,7 @@ bool LiveIntervalRPStage::initGCNRegion() {
     return false;
 
   unsigned LIRP = estimateGreedyVGPRPressure(
-      RegionBegin, RegionEnd, DAG.LiveIns[RegionIdx], *DAG.getLIS(),
+      RegionBegin, RegionEnd, DAG.VirtLiveIns[RegionIdx], *DAG.getLIS(),
       DAG.MF.getRegInfo(), static_cast<const SIRegisterInfo &>(*DAG.TRI));
 
   unsigned NewVGPRThresholdPercent =
@@ -2900,11 +3003,12 @@ bool RewriteMFMAFormStage::rewrite(
   // Bulk update the LIS.
   DAG.LIS->reanalyze(DAG.MF);
   // Liveins may have been modified for cross RC copies
-  RegionPressureMap LiveInUpdater(&DAG, false);
-  LiveInUpdater.buildLiveRegMap();
+  RegionPressureMap VirtLiveInUpdater(&DAG, false);
+  VirtLiveInUpdater.buildVirtLiveRegMap();
 
   for (unsigned Region = 0; Region < DAG.Regions.size(); Region++)
-    DAG.LiveIns[Region] = LiveInUpdater.getLiveRegsForRegionIdx(Region);
+    DAG.VirtLiveIns[Region] =
+        VirtLiveInUpdater.getVirtLiveRegsForRegionIdx(Region);
 
   DAG.Pressure[RegionIdx] = DAG.getRealRegPressure(RegionIdx);
 
@@ -2947,7 +3051,8 @@ void PreRARematStage::finalizeGCNSchedStage() {
   DAG.setTargetOccupancy(*TargetOcc - 1);
   Strategy->rollbackRecordedRemats();
   for (unsigned RegionIdx : RescheduleRegions.set_bits()) {
-    DAG.RegionLiveOuts.getLiveRegsForRegionIdx(RegionIdx) = LiveOuts[RegionIdx];
+    DAG.RegionVirtLiveOuts.getVirtLiveRegsForRegionIdx(RegionIdx) =
+        LiveOuts[RegionIdx];
     DAG.Pressure[RegionIdx] = DAG.getRealRegPressure(RegionIdx);
   }
 
