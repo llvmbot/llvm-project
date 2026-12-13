@@ -4497,6 +4497,16 @@ Instruction *InstCombinerImpl::visitSwitchInst(SwitchInst &SI) {
       // Prevent creation of large case values by excluding extremes.
       return [](const APInt &Case, const APInt &C) { return Case ^ C; };
 
+    if (match(Cond, m_Intrinsic<Intrinsic::usub_sat>(m_Value(Op0),
+                                                     m_APInt(CondOpC))) &&
+        all_of(SI.cases(), [&](const auto &Case) {
+          const APInt &CaseVal = Case.getCaseValue()->getValue();
+          return CaseVal.ule(~*CondOpC) &&
+                 (!CaseVal.isZero() ||
+                  Case.getCaseSuccessor() == SI.getDefaultDest());
+        }))
+      return [](const APInt &Case, const APInt &C) { return Case + C; };
+
     return nullptr;
   };
 
