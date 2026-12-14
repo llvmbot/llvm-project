@@ -188,8 +188,9 @@ template <typename SPTy> struct ContainsMatchingVectorElement_match {
 
   template <typename ITy> bool match(ITy *V) const {
     auto *C = dyn_cast<Constant>(V);
-    return C && C->containsMatchingVectorElement(
-                    [&](Constant *E) { return SubPattern.match(E); });
+    return C && C->getType()->isVectorTy() &&
+           C->containsMatchingVectorElement(
+               [&](Constant *E) { return SubPattern.match(E); });
   }
 };
 
@@ -262,8 +263,8 @@ template <typename APTy> struct ap_match {
       Res = &CI->getValue();
       return true;
     }
-    if (V->getType()->isVectorTy())
-      if (const auto *C = dyn_cast<Constant>(V))
+    if (const auto *C = dyn_cast<Constant>(V))
+      if (C->getType()->isVectorTy())
         if (auto *CI =
                 dyn_cast_or_null<ConstantTy>(C->getSplatValue(AllowPoison))) {
           Res = &CI->getValue();
@@ -349,8 +350,9 @@ public:
   template <typename ITy> bool match_impl(ITy *V) const {
     if (const auto *CV = dyn_cast<ConstantVal>(V))
       return this->isValue(CV->getValue());
-    if (isa<VectorType>(V->getType()))
-      return matchVector(V);
+    if (const auto *C = dyn_cast<Constant>(V))
+      if (isa<VectorType>(C->getType()))
+        return matchVector(C);
     return false;
   }
 
@@ -386,8 +388,8 @@ template <typename Predicate> struct api_pred_ty : public Predicate {
         Res = &CI->getValue();
         return true;
       }
-    if (V->getType()->isVectorTy())
-      if (const auto *C = dyn_cast<Constant>(V))
+    if (const auto *C = dyn_cast<Constant>(V))
+      if (C->getType()->isVectorTy())
         if (auto *CI = dyn_cast_or_null<ConstantInt>(
                 C->getSplatValue(/*AllowPoison=*/true)))
           if (this->isValue(CI->getValue())) {
@@ -413,8 +415,8 @@ template <typename Predicate> struct apf_pred_ty : public Predicate {
         Res = &CI->getValue();
         return true;
       }
-    if (V->getType()->isVectorTy())
-      if (const auto *C = dyn_cast<Constant>(V))
+    if (const auto *C = dyn_cast<Constant>(V))
+      if (C->getType()->isVectorTy())
         if (auto *CI = dyn_cast_or_null<ConstantFP>(
                 C->getSplatValue(/* AllowPoison */ true)))
           if (this->isValue(CI->getValue())) {
@@ -975,8 +977,8 @@ struct specific_fpval {
   template <typename ITy> bool match(ITy *V) const {
     if (const auto *CFP = dyn_cast<ConstantFP>(V))
       return CFP->isExactlyValue(Val);
-    if (V->getType()->isVectorTy())
-      if (const auto *C = dyn_cast<Constant>(V))
+    if (const auto *C = dyn_cast<Constant>(V))
+      if (C->getType()->isVectorTy())
         if (auto *CFP = dyn_cast_or_null<ConstantFP>(C->getSplatValue()))
           return CFP->isExactlyValue(Val);
     return false;
@@ -1016,9 +1018,10 @@ template <bool AllowPoison> struct specific_intval {
 
   template <typename ITy> bool match(ITy *V) const {
     const auto *CI = dyn_cast<ConstantInt>(V);
-    if (!CI && V->getType()->isVectorTy())
+    if (!CI)
       if (const auto *C = dyn_cast<Constant>(V))
-        CI = dyn_cast_or_null<ConstantInt>(C->getSplatValue(AllowPoison));
+        if (C->getType()->isVectorTy())
+          CI = dyn_cast_or_null<ConstantInt>(C->getSplatValue(AllowPoison));
 
     return CI && APInt::isSameValue(CI->getValue(), Val);
   }
@@ -1031,9 +1034,10 @@ template <bool AllowPoison> struct specific_intval64 {
 
   template <typename ITy> bool match(ITy *V) const {
     const auto *CI = dyn_cast<ConstantInt>(V);
-    if (!CI && V->getType()->isVectorTy())
+    if (!CI)
       if (const auto *C = dyn_cast<Constant>(V))
-        CI = dyn_cast_or_null<ConstantInt>(C->getSplatValue(AllowPoison));
+        if (C->getType()->isVectorTy())
+          CI = dyn_cast_or_null<ConstantInt>(C->getSplatValue(AllowPoison));
 
     return CI && CI->getValue() == Val;
   }
