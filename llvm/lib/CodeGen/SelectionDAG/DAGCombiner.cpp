@@ -9321,6 +9321,21 @@ SDValue DAGCombiner::visitOR(SDNode *N) {
   if (SimplifyDemandedBits(SDValue(N, 0)))
     return SDValue(N, 0);
 
+  // Re-infer the disjoint flag. A transform that rewrites an operand of an or
+  // has to drop it: SimplifyDemandedBits replaces an operand with a value that
+  // only agrees inside the demanded bits, while disjoint describes every bit.
+  // Re-proving it where the flag is dropped is not an option either, since the
+  // replacement is merely recorded there and applied once the stack unwinds.
+  // So the flag stays lost even after the operands provably share no bits
+  // again, and consumers that only look at the flag, such as
+  // isBaseWithConstantOffset by way of isADDLike, no longer see an add-like
+  // node. Prove it from the current operands instead of carrying it over.
+  //
+  // Set the flag in place rather than returning the node: visit() reporting a
+  // change skips the target-specific combine and the promotion step below it.
+  if (!N->getFlags().hasDisjoint() && DAG.haveNoCommonBitsSet(N0, N1))
+    N->setFlags(N->getFlags() | SDNodeFlags::Disjoint);
+
   // If OR can be rewritten into ADD, try combines based on ADD.
   if ((!LegalOperations || TLI.isOperationLegal(ISD::ADD, VT)) &&
       DAG.isADDLike(SDValue(N, 0)))
