@@ -3914,7 +3914,8 @@ QualType Sema::CheckTemplateIdType(ElaboratedTypeKeyword Keyword,
             DeductionInfo->addSFINAEDiagnostic(
                 OldDiag.first,
                 PDiag(diag::err_typename_nested_not_found_requirement)
-                    << FailedDescription << FailedCond->getSourceRange());
+                    << std::move(FailedDescription)
+                    << FailedCond->getSourceRange());
           }
         }
       }
@@ -11490,8 +11491,7 @@ Sema::CheckTypenameType(ElaboratedTypeKeyword Keyword,
 
         Diag(FailedCond->getExprLoc(),
              diag::err_typename_nested_not_found_requirement)
-          << FailedDescription
-          << FailedCond->getSourceRange();
+            << std::move(FailedDescription) << FailedCond->getSourceRange();
         return QualType();
       }
 
