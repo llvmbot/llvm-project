@@ -1013,6 +1013,15 @@ ModRefInfo BasicAAResult::getModRefInfo(const CallBase *Call,
     if (!AI->isStaticAlloca() && isIntrinsicCall(Call, Intrinsic::stackrestore))
       return ModRefInfo::Mod;
 
+  // Lifetime markers without operand bundles only access their alloca. Skip
+  // the generic argument handling below if Loc is based on a different object.
+  if (Call->isLifetimeStartOrEnd() && !Call->hasOperandBundles()) {
+    const Value *Marked = Call->getArgOperand(0);
+    if (isa<AllocaInst>(Marked) && Marked != Object &&
+        (isIdentifiedObject(Object) || isa<Argument>(Object)))
+      return ModRefInfo::NoModRef;
+  }
+
   // We can completely ignore inaccessible memory here, because MemoryLocations
   // can only reference accessible memory.
   auto ME = AAQI.AAR.getMemoryEffects(Call, AAQI)
