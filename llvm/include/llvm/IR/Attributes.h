@@ -423,17 +423,27 @@ public:
   }
 };
 
-/// The enum function attributes available in an AttributeListImpl, so that
-/// AttributeList can query them inline.
+/// Summary attribute data stored in AttributeListImpl for inline queries.
 class AttributeListImplBase {
 protected:
   AttributeBitSet AvailableFunctionAttrs;
+  /// Union of enum attributes available at any index.
+  AttributeBitSet AvailableSomewhereAttrs;
+  MemoryEffects FunctionMemoryEffects = MemoryEffects::unknown();
 
 public:
   /// Return true if the function has an enum attribute of the given kind.
   bool hasFnAttribute(Attribute::AttrKind Kind) const {
     return AvailableFunctionAttrs.hasAttribute(Kind);
   }
+
+  /// Return true if any index has an enum attribute of the given kind.
+  bool hasAttributeSomewhere(Attribute::AttrKind Kind) const {
+    return AvailableSomewhereAttrs.hasAttribute(Kind);
+  }
+
+  /// Return the memory effects of the function attributes.
+  MemoryEffects getFnMemoryEffects() const { return FunctionMemoryEffects; }
 };
 
 //===----------------------------------------------------------------------===//
@@ -973,7 +983,8 @@ public:
 
   /// Return true if the attribute exists for the given argument
   bool hasParamAttr(unsigned ArgNo, Attribute::AttrKind Kind) const {
-    return hasAttributeAtIndex(ArgNo + FirstArgIndex, Kind);
+    return pImpl && pImpl->hasAttributeSomewhere(Kind) &&
+           hasAttributeAtIndex(ArgNo + FirstArgIndex, Kind);
   }
 
   /// Return true if the attribute exists for the given argument
@@ -988,7 +999,8 @@ public:
 
   /// Return true if the attribute exists for the return value.
   bool hasRetAttr(Attribute::AttrKind Kind) const {
-    return hasAttributeAtIndex(ReturnIndex, Kind);
+    return pImpl && pImpl->hasAttributeSomewhere(Kind) &&
+           hasAttributeAtIndex(ReturnIndex, Kind);
   }
 
   /// Return true if the attribute exists for the return value.
@@ -1114,7 +1126,9 @@ public:
   LLVM_ABI AllocFnKind getAllocKind() const;
 
   /// Returns memory effects of the function.
-  LLVM_ABI MemoryEffects getMemoryEffects() const;
+  MemoryEffects getMemoryEffects() const {
+    return pImpl ? pImpl->getFnMemoryEffects() : MemoryEffects::unknown();
+  }
 
   /// Return the attributes at the index as a string.
   LLVM_ABI std::string getAsString(unsigned Index,

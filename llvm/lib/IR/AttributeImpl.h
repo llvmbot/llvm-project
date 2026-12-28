@@ -329,8 +329,6 @@ class AttributeListImpl final
 
 private:
   unsigned NumAttrSets; ///< Number of entries in this set.
-  /// Union of enum attributes available at any index.
-  AttributeBitSet AvailableSomewhereAttrs;
 
 public:
   AttributeListImpl(ArrayRef<AttributeSet> Sets);
