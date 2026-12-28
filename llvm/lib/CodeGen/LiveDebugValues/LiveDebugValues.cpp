@@ -82,13 +82,9 @@ public:
 };
 
 struct LiveDebugValues {
-  LiveDebugValues();
-  ~LiveDebugValues() = default;
   bool run(MachineFunction &MF, bool ShouldEmitDebugEntryValues);
 
 private:
-  std::unique_ptr<LDVImpl> InstrRefImpl;
-  std::unique_ptr<LDVImpl> VarLocImpl;
   MachineDominatorTree MDT;
 };
 } // namespace
@@ -102,12 +98,6 @@ INITIALIZE_PASS(LiveDebugValuesLegacy, DEBUG_TYPE, "Live DEBUG_VALUE analysis",
 
 /// Default construct and initialize the pass.
 LiveDebugValuesLegacy::LiveDebugValuesLegacy() : MachineFunctionPass(ID) {}
-
-LiveDebugValues::LiveDebugValues() {
-  InstrRefImpl =
-      std::unique_ptr<LDVImpl>(llvm::makeInstrRefBasedLiveDebugValues());
-  VarLocImpl = std::unique_ptr<LDVImpl>(llvm::makeVarLocBasedLiveDebugValues());
-}
 
 PreservedAnalyses
 LiveDebugValuesPass::run(MachineFunction &MF,
@@ -133,17 +123,22 @@ bool LiveDebugValuesLegacy::runOnMachineFunction(MachineFunction &MF) {
 
 bool LiveDebugValues::run(MachineFunction &MF,
                           bool ShouldEmitDebugEntryValues) {
+  // No subprogram means this function contains no debuginfo.
+  if (!MF.getFunction().getSubprogram())
+    return false;
+
   bool InstrRefBased = MF.useDebugInstrRef();
   // Allow the user to force selection of InstrRef LDV.
   InstrRefBased |= ForceInstrRefLDV;
 
-  LDVImpl *TheImpl = &*VarLocImpl;
+  std::unique_ptr<LDVImpl> TheImpl(InstrRefBased
+                                       ? makeInstrRefBasedLiveDebugValues()
+                                       : makeVarLocBasedLiveDebugValues());
 
   MachineDominatorTree *DomTree = nullptr;
   if (InstrRefBased) {
     DomTree = &MDT;
     MDT.recalculate(MF);
-    TheImpl = &*InstrRefImpl;
   }
 
   return TheImpl->ExtendRanges(MF, DomTree, ShouldEmitDebugEntryValues,
